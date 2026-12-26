@@ -27,7 +27,40 @@ HGB = dict(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf
 # 名前: (説明, 決算短信の特徴量を使うか, 乱数の数, 勾配ブースティングの設定)
 SPECS = {
     "M1_ens5": ("今の特徴量 + 決算短信の特徴量8個、乱数5通りの平均(検証: 3か月の最終候補 +2.7%、REF +2.3%)", True, 5, {}),
+    "M2_pead": ("M1 + 決算への反応2個(開示の前日→3営業日後の市場との差とその順位)、乱数5通りの平均(検証: +3.0%、REF +2.3%)", True, 5, {}),
 }
+# 追加の特徴量(名前 → 種類)。作り方は検証台と同じ(research/experiments/2026-12-26_sector_pead.py)
+EXTRA = {"M2_pead": ["pead"]}
+
+
+def pead_panel(fins: pd.DataFrame, w) -> pd.DataFrame:
+    """決算への反応: 決算短信の開示日 d0(休日なら次の営業日)の前日の終値 → d0 から3営業日後の終値のリターンから、
+    同じ期間の全銘柄平均(±50%で切る)を引いたもの(±50%で切る)。d0+3 の日から130営業日まで使う(先読みなし)"""
+    from .kessan import tidy_fins
+    px = w.m.adj_close.sort_index()
+    dates = px.index
+    codes = pd.Index(px.columns.astype(str))
+    f = tidy_fins(fins)
+    st = f[f["doc"].str.contains("FinancialStatements") & ~f["doc"].str.contains("REIT")]
+    st = st[st["code"].isin(set(codes))].drop_duplicates(["code", "date"])
+    d0 = dates.searchsorted(st["date"].to_numpy())
+    ok = (d0 >= 1) & (d0 + 3 < len(dates))
+    st, d0 = st[ok].copy(), d0[ok]
+    ci = codes.get_indexer(st["code"])
+    P = px.to_numpy(dtype=float)
+    r = P[d0 + 3, ci] / P[d0 - 1, ci] - 1
+    mk = (px / px.shift(4) - 1).clip(-0.5, 0.5).mean(axis=1).to_numpy()
+    st["pead"] = np.clip(r - mk[d0 + 3], -0.5, 0.5)
+    st["avail"] = dates[d0 + 3]
+    st = st.dropna(subset=["pead"]).drop_duplicates(["code", "avail"], keep="last")
+    pan = st.pivot(index="avail", columns="code", values="pead").reindex(index=dates, columns=codes).ffill(limit=130)
+    pan.columns = px.columns
+    return pan.reindex(w.elig.index)
+
+
+def _pead_cross(pan: pd.DataFrame, i: int, idx) -> pd.DataFrame:
+    v = pan.iloc[i].reindex(idx)
+    return pd.DataFrame({"e_pead": v.to_numpy(), "r_pead": v.rank(pct=True).to_numpy()}, index=idx)
 
 
 def earn_panels(fins: pd.DataFrame, w) -> dict:
@@ -58,9 +91,16 @@ def train(name: str, w, fins: pd.DataFrame | None) -> dict:
         parts = [_earn_cross(E, pos[d], g.index) for d, g in S.groupby("date", sort=False)]
         S = pd.concat([S, pd.concat(parts).set_axis(S.index)], axis=1) if parts else S
         cols += ["e_" + k for k in E]
+    extra = EXTRA.get(name, [])
+    if "pead" in extra:
+        pan = pead_panel(fins, w)
+        pos = {d: i for i, d in enumerate(w.elig.index)}
+        parts = [_pead_cross(pan, pos[d], g.index) for d, g in S.groupby("date", sort=False)]
+        S = pd.concat([S, pd.concat(parts).set_axis(S.index)], axis=1)
+        cols += ["e_pead", "r_pead"]
     ok = S.dropna(subset=["exrank"])
     models = [HistGradientBoostingRegressor(**{**HGB, **prm}, random_state=s).fit(ok[cols], ok["exrank"]) for s in range(nseed)]
-    return {"name": name, "desc": desc, "models": models, "cols": cols, "use_earn": use_earn,
+    return {"name": name, "desc": desc, "models": models, "cols": cols, "use_earn": use_earn, "extra": extra,
             "trained_until": str(S["date"].max().date()), "n_samples": len(ok)}
 
 
@@ -81,12 +121,16 @@ def load_all() -> list[dict]:
     return out
 
 
-def score(b: dict, w, i: int, E: dict | None) -> pd.Series:
+def score(b: dict, w, i: int, E: dict | None, pan: pd.DataFrame | None = None) -> pd.Series:
     X, _ = cross_section(w, i)
     if b["use_earn"]:
         if E is None:
             raise ValueError("決算短信のデータがありません")
         X = pd.concat([X, _earn_cross(E, i, X.index)], axis=1)
+    if "pead" in b.get("extra", []):
+        if pan is None:
+            raise ValueError("決算への反応の特徴量がありません")
+        X = pd.concat([X, _pead_cross(pan, i, X.index)], axis=1)
     return pd.Series(np.mean([m.predict(X[b["cols"]]) for m in b["models"]], axis=0), index=X.index)
 
 
@@ -102,9 +146,15 @@ def run_shadow(w, i: int, today: pd.DataFrame, status: dict, fins: pd.DataFrame 
             E = earn_panels(fins, w)
         except Exception as e:
             log.warning(f"チャレンジャー用の決算短信の特徴量を作れません: {e}")
+    pan = None
+    if any("pead" in b.get("extra", []) for b in bs) and fins is not None and len(fins):
+        try:
+            pan = pead_panel(fins, w)
+        except Exception as e:
+            log.warning(f"チャレンジャー用の決算への反応の特徴量を作れません: {e}")
     for b in bs:
         try:
-            s = score(b, w, i, E).reindex(today.index)
+            s = score(b, w, i, E, pan).reindex(today.index)
             t = today.assign(score=s).sort_values("score", ascending=False)
             rows += [(b["name"], c, k + 1, float(t.loc[c, "score"])) for k, c in enumerate(focus_candidates(t, status).head(5).index)]
         except Exception as e:
